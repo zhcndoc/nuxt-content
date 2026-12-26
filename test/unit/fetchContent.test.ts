@@ -1,21 +1,19 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import type { H3Event } from 'h3'
 import { fetchDatabase, fetchQuery } from '../../src/runtime/internal/api'
+import type { RequestEvent } from '../../src/runtime/internal/event'
 
-vi.mock('h3', async importOriginal => ({
-  ...(await importOriginal<typeof import('h3')>()),
-  getRequestHeaders: () => ({
-    'content-length': '700000',
-    'transfer-encoding': 'chunked',
-    'content-encoding': 'gzip',
-    'expect': '100-continue',
-    'cookie': 'a=b',
-    'authorization': 'Bearer token',
-  }),
-}))
+const requestHeaders = {
+  'content-length': '700000',
+  'transfer-encoding': 'chunked',
+  'content-encoding': 'gzip',
+  'expect': '100-continue',
+  'cookie': 'a=b',
+  'authorization': 'Bearer token',
+}
 
 const $fetch = vi.fn().mockResolvedValue([])
-const event = { $fetch } as unknown as H3Event
+const event = { $fetch, headers: new Headers(requestHeaders) } as unknown as H3Event
 
 describe('fetchContent', () => {
   beforeEach(() => {
@@ -23,10 +21,13 @@ describe('fetchContent', () => {
   })
 
   const expectForwardedHeaders = (headers: Record<string, string | undefined>) => {
+    // Server path: undefined overrides stop h3 merging the incoming
+    // content-length/content-encoding back into the internal request.
     expect(headers['content-length']).toBeUndefined()
     expect(headers['transfer-encoding']).toBeUndefined()
     expect(headers['content-encoding']).toBeUndefined()
     expect(headers.expect).toBeUndefined()
+    expect(headers['accept-encoding']).toBeUndefined()
     expect(headers.cookie).toBe('a=b')
     expect(headers.authorization).toBe('Bearer token')
   }
@@ -41,6 +42,27 @@ describe('fetchContent', () => {
     expect(options.body).toEqual({ sql: 'SELECT 1' })
     expectForwardedHeaders(options.headers)
     expect(options.headers['content-type']).toBe('application/json')
+  })
+
+  it('reads the headers of a web standard request event', async () => {
+    const fetch = vi.fn().mockResolvedValue([])
+    await fetchQuery({ req: { headers: new Headers(requestHeaders) } } as unknown as RequestEvent, 'test', 'SELECT 1', fetch)
+
+    expect(fetch).toHaveBeenCalledTimes(1)
+    const [, url, options] = fetch.mock.calls[0]!
+    expect(url).toBe('/__nuxt_content/test/query')
+    expectForwardedHeaders(options.headers)
+  })
+
+  it('does not set undefined headers when there is no incoming request', async () => {
+    const fetch = vi.fn().mockResolvedValue('')
+    await fetchDatabase(undefined, 'test', fetch)
+
+    expect(fetch).toHaveBeenCalledTimes(1)
+    const [, url, options] = fetch.mock.calls[0]!
+    expect(url).toBe('/__nuxt_content/test/sql_dump.txt')
+    expect(Object.values(options.headers)).not.toContain(undefined)
+    expect(new Headers(options.headers).get('content-encoding')).toBeNull()
   })
 
   it('does not forward body headers of the incoming request to the dump endpoint', async () => {
